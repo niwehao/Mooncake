@@ -2651,6 +2651,22 @@ def test_dataproto_matrix_row_only_uses_one_ranged_call() -> None:
     assert store.get_into_ranges_calls == before_calls + 1
 
 
+def test_batched_ranges_handle_empty_chunks_and_preserve_fragment_cap() -> None:
+    store, transfer = make_transfer(buffer_pool=FakeBufferPool())
+    parts = [b"", b"ab", b"", b"cde", b""]
+    chunks = []
+    for index, data in enumerate(parts):
+        key = f"part-{index}"
+        store.objects[key] = data
+        chunks.append({"key": key, "bytes": len(data)})
+    requests = [({"chunks": chunks}, [(2, 0, 3), (1, 3, 2), (2, 5, 1)])]
+
+    assert transfer._transport.read_payload_ranges_batch(requests, 3) is None
+    assert store.get_into_ranges_calls == 0
+    assert transfer._transport.read_payload_ranges_batch(requests, 4) == [b"cdebcc"]
+    assert store.get_into_ranges_calls == 1
+
+
 def test_dataproto_matrix_range_cap_falls_back(monkeypatch) -> None:
     store, transfer = make_transfer(buffer_pool=FakeBufferPool())
     matrix = np.arange(48, dtype=np.int16).reshape(6, 8)
@@ -4624,6 +4640,32 @@ def test_dataproto_helper_bool_list_rows_with_empty_row_keep_bool_values() -> No
     values = result["non_tensor_batch"]["flags"].tolist()
     assert values == [[True, False], []]
     assert all(isinstance(item, bool) for row in values for item in row)
+
+
+@pytest.mark.parametrize("explicit_schema", [False, True])
+@pytest.mark.parametrize(
+    "values",
+    [
+        [{1: "one", -2: {3: "nested"}}, {4: "four"}],
+        [{1: "one", -2: {3: "nested"}}, None],
+        [{"outer": {1: "one"}}, {"outer": {2: "two"}}],
+    ],
+)
+def test_dataproto_msgpack_preserves_integer_map_keys(values, explicit_schema) -> None:
+    _store, transfer = make_transfer()
+    rows = np.empty(len(values), dtype=object)
+    rows[:] = values
+    schemas = (
+        {"mapping": FieldSchema(codec="msgpack_ragged")} if explicit_schema else None
+    )
+    ref = transfer.put_dataproto(
+        SimpleDataProto(non_tensor_batch={"mapping": rows}),
+        field_schemas=schemas,
+    )
+
+    assert ref.encoded_non_tensor["mapping"]["codec"] == "msgpack_ragged"
+    result = transfer.get_dataproto(ref)
+    assert result["non_tensor_batch"]["mapping"].tolist() == values
 
 
 def test_msgpack_ragged_decode_validates_row_count() -> None:
